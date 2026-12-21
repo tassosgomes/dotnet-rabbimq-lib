@@ -21,7 +21,7 @@ internal abstract class RmqConsumerHostedServiceBase<T> : IHostedService, IRmqCo
     private CancellationTokenSource? _stoppingCts;
     private Task? _monitorTask;
     private bool _isStarted;
-    private bool _disposed;
+    private int _disposeState;
 
     protected RmqConsumerHostedServiceBase(
         IRmqConnectionManager connectionManager,
@@ -55,6 +55,8 @@ internal abstract class RmqConsumerHostedServiceBase<T> : IHostedService, IRmqCo
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
+
         await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -72,18 +74,37 @@ internal abstract class RmqConsumerHostedServiceBase<T> : IHostedService, IRmqCo
         }
         finally
         {
-            _lifecycleLock.Release();
+            ReleaseLifecycleLock();
         }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
+        if (Volatile.Read(ref _disposeState) == DisposedDone)
+        {
+            return;
+        }
+
         Task? monitorTask;
         ConsumerSession? session;
 
-        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // DisposeAsync completed while this stop was waiting for the lifecycle lock.
+            return;
+        }
+
+        try
+        {
+            if (Volatile.Read(ref _disposeState) == DisposedDone)
+            {
+                return;
+            }
+
             if (!_isStarted && _session is null)
             {
                 return;
@@ -104,7 +125,7 @@ internal abstract class RmqConsumerHostedServiceBase<T> : IHostedService, IRmqCo
         }
         finally
         {
-            _lifecycleLock.Release();
+            ReleaseLifecycleLock();
         }
 
         await CloseSessionAsync(session, cancellationToken).ConfigureAwait(false);
@@ -125,14 +146,20 @@ internal abstract class RmqConsumerHostedServiceBase<T> : IHostedService, IRmqCo
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.CompareExchange(ref _disposeState, DisposedDisposing, DisposedNone) != DisposedNone)
         {
             return;
         }
 
-        await StopAsync().ConfigureAwait(false);
-        _disposed = true;
-        _lifecycleLock.Dispose();
+        try
+        {
+            await StopAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref _disposeState, DisposedDone);
+            _lifecycleLock.Dispose();
+        }
     }
 
     private async Task StartSessionAsync(CancellationToken cancellationToken)
@@ -236,12 +263,16 @@ internal abstract class RmqConsumerHostedServiceBase<T> : IHostedService, IRmqCo
                     }
                     finally
                     {
-                        _lifecycleLock.Release();
+                        ReleaseLifecycleLock();
                     }
 
                     break;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (ObjectDisposedException) when (Volatile.Read(ref _disposeState) == DisposedDone)
                 {
                     return;
                 }
@@ -283,9 +314,25 @@ internal abstract class RmqConsumerHostedServiceBase<T> : IHostedService, IRmqCo
         await session.Channel.DisposeAsync().ConfigureAwait(false);
     }
 
+    private const int DisposedNone = 0;
+    private const int DisposedDisposing = 1;
+    private const int DisposedDone = 2;
+
+    private void ReleaseLifecycleLock()
+    {
+        try
+        {
+            _lifecycleLock.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // DisposeAsync disposed the lock after this lifecycle operation finished.
+        }
+    }
+
     private void ThrowIfDisposed()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeState) != DisposedNone, this);
     }
 
     private sealed record ConsumerSession(
